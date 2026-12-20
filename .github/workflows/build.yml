@@ -1,73 +1,195 @@
-name: macOS Universal DMG
+name: Swift · DMG
 
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      channel:
+        description: 发布渠道
+        required: true
+        type: choice
+        default: stable
+        options:
+          - stable
+          - nightly
+      tag:
+        description: 选择已有标签，如 v1.0.1 或 v1.0.1-nightly.2。留空只构建附件。
+        required: false
+        type: string
 
 permissions:
   contents: read
 
+env:
+  GIT_CONFIG_GLOBAL: /dev/null
+  GIT_CONFIG_NOSYSTEM: '1'
+
+concurrency:
+  group: swift-dmg-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
-  build:
-    runs-on: macos-26
-    timeout-minutes: 20
+  prepare:
+    if: github.event.deleted != true
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.version.outputs.sha }}
+      version: ${{ steps.version.outputs.version }}
+      build: ${{ steps.version.outputs.build }}
+      tag: ${{ steps.version.outputs.tag }}
+      channel: ${{ steps.version.outputs.channel }}
+      local_release: ${{ steps.version.outputs.local_release }}
+      changes: ${{ steps.version.outputs.changes }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        env:
+          GIT_CONFIG_GLOBAL: ${{ runner.temp }}/checkout.gitconfig
         with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate source, version and changelog
+        id: version
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+        run: python3 scripts/prepare_release.py
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.local_release != 'true'
+    name: DMG · ${{ matrix.arch }}
+    runs-on: macos-26
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x86_64, universal]
+    env:
+      ARCH: ${{ matrix.arch }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      BUILD: ${{ needs.prepare.outputs.build }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        env:
+          GIT_CONFIG_GLOBAL: ${{ runner.temp }}/checkout.gitconfig
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
 
-      - name: Build and package Universal DMG
+      - name: Build Release and verify app
         shell: bash
         run: |
           set -euo pipefail
-
+          archs="$ARCH"
+          if [[ "$ARCH" == universal ]]; then archs="arm64 x86_64"; fi
           products="$RUNNER_TEMP/stereotile-products"
-          payload="$RUNNER_TEMP/stereotile-dmg"
-          artifacts="$RUNNER_TEMP/stereotile-artifacts"
-          settings=("CONFIGURATION_BUILD_DIR=$products")
-          build_ref="${GITHUB_SHA:0:12}"
-
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            tag_pattern='^v([0-9]+(\.[0-9]+){1,2})(-nightly\.([1-9][0-9]*))?$'
-            if [[ ! "$GITHUB_REF_NAME" =~ $tag_pattern ]]; then
-              echo "Expected a version tag such as v1.0, v1.0.1 or v1.0.1-nightly.3." >&2
-              exit 1
-            fi
-            settings+=("MARKETING_VERSION=${BASH_REMATCH[1]}")
-            if [[ -n "${BASH_REMATCH[4]}" ]]; then
-              settings+=("CURRENT_PROJECT_VERSION=${BASH_REMATCH[4]}")
-            fi
-            build_ref="$GITHUB_REF_NAME"
-          fi
-
           xcodebuild -version
           xcodebuild -project StereoTile.xcodeproj -scheme StereoTile \
             -configuration Release -destination 'generic/platform=macOS' \
             -derivedDataPath "$RUNNER_TEMP/stereotile-derived-data" \
-            "${settings[@]}" build
+            "ARCHS=$archs" ONLY_ACTIVE_ARCH=NO "CONFIGURATION_BUILD_DIR=$products" build
 
           app="$products/StereoTile.app"
-          xcrun lipo "$app/Contents/MacOS/StereoTile" -verify_arch arm64 x86_64
+          plist="$app/Contents/Info.plist"
+          test "$(plutil -extract CFBundleShortVersionString raw -o - "$plist")" = "$VERSION"
+          test "$(plutil -extract CFBundleVersion raw -o - "$plist")" = "$BUILD"
+          test -s "$app/Contents/Resources/MetalDepthShaders.metal"
+          actual=$(xcrun lipo -archs "$app/Contents/MacOS/StereoTile" | tr ' ' '\n' | LC_ALL=C sort | paste -sd ' ' -)
+          test "$actual" = "$archs"
           codesign --verify --strict --all-architectures "$app"
 
+      - name: Package DMG and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          payload="$RUNNER_TEMP/stereotile-dmg"
+          artifacts="$RUNNER_TEMP/stereotile-artifacts"
           mkdir -p "$payload" "$artifacts"
-          ditto "$app" "$payload/StereoTile.app"
+          ditto "$RUNNER_TEMP/stereotile-products/StereoTile.app" "$payload/StereoTile.app"
           ln -s /Applications "$payload/Applications"
 
-          image="StereoTile-$build_ref-universal.dmg"
-          hdiutil create -fs HFS+ -format UDZO -volname StereoTile -nospotlight \
-            -srcfolder "$payload" "$artifacts/$image"
-          hdiutil verify "$artifacts/$image"
           cd "$artifacts"
+          image="StereoTile-$VERSION-$BUILD-$ARCH.dmg"
+          hdiutil create -fs HFS+ -format UDZO -volname StereoTile -nospotlight \
+            -srcfolder "$payload" "$image"
+          hdiutil verify "$image"
           shasum -a 256 "$image" > "$image.sha256"
 
       - name: Upload DMG and checksum
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: StereoTile-Universal-DMG
+          name: stereotile-dmg-${{ matrix.arch }}
           path: |
-            ${{ runner.temp }}/stereotile-artifacts/*.dmg
-            ${{ runner.temp }}/stereotile-artifacts/*.dmg.sha256
+            ${{ runner.temp }}/stereotile-artifacts/StereoTile-${{ env.VERSION }}-${{ env.BUILD }}-${{ matrix.arch }}.dmg
+            ${{ runner.temp }}/stereotile-artifacts/StereoTile-${{ env.VERSION }}-${{ env.BUILD }}-${{ matrix.arch }}.dmg.sha256
           if-no-files-found: error
+          retention-days: 14
           compression-level: 0
+
+  release:
+    name: Release · ${{ needs.prepare.outputs.channel }}
+    needs: [prepare, build]
+    if: >-
+      needs.prepare.outputs.local_release != 'true' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.tag != ''))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download all architecture packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: stereotile-dmg-*
+          path: release-assets
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Verify assets and publish Release
+        working-directory: release-assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.sha }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD: ${{ needs.prepare.outputs.build }}
+          CHANNEL: ${{ needs.prepare.outputs.channel }}
+          CHANGES: ${{ needs.prepare.outputs.changes }}
+        run: |
+          set -euo pipefail
+          assets=()
+          for arch in arm64 x86_64 universal; do
+            image="StereoTile-$VERSION-$BUILD-$arch.dmg"
+            test -s "$image"
+            sha256sum "$image" | cmp - "$image.sha256"
+            assets+=("$image" "$image.sha256")
+          done
+
+          flags=(--verify-tag)
+          case "$CHANNEL" in
+            stable) channel_name=Stable ;;
+            nightly) channel_name=Nightly; flags+=(--prerelease) ;;
+            *) exit 1 ;;
+          esac
+          notes="$RUNNER_TEMP/release-notes.md"
+          printf '## 本次更新\n\n%s\n\n' "$CHANGES" > "$notes"
+          cat >> "$notes" <<'NOTES'
+          ## 下载安装
+
+          需要 macOS 14 或更高版本。Apple Silicon 请选择 `arm64`，Intel 请选择 `x86_64`，`universal` 同时支持两种芯片。
+
+          打开 DMG，将 StereoTile 拖到「应用程序」。应用使用 ad-hoc 签名，未经过 Developer ID 签名和 Apple 公证。首次打开时 macOS 可能会拦截。
+
+          每个 DMG 都附有对应的 `.dmg.sha256` 校验文件。
+          NOTES
+
+          tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)
+          if [[ "$tag_sha" != "$SOURCE_SHA" ]]; then
+            echo "::error::The release tag no longer points at the checked commit."
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" "${assets[@]}" \
+            --repo "$GITHUB_REPOSITORY" "${flags[@]}" \
+            --title "StereoTile $VERSION (build $BUILD) · $channel_name" \
+            --notes-file "$notes"
