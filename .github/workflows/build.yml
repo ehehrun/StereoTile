@@ -1,0 +1,73 @@
+name: macOS Universal DMG
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Build and package Universal DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          products="$RUNNER_TEMP/stereotile-products"
+          payload="$RUNNER_TEMP/stereotile-dmg"
+          artifacts="$RUNNER_TEMP/stereotile-artifacts"
+          settings=("CONFIGURATION_BUILD_DIR=$products")
+          build_ref="${GITHUB_SHA:0:12}"
+
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tag_pattern='^v([0-9]+(\.[0-9]+){1,2})(-nightly\.([1-9][0-9]*))?$'
+            if [[ ! "$GITHUB_REF_NAME" =~ $tag_pattern ]]; then
+              echo "Expected a version tag such as v1.0, v1.0.1 or v1.0.1-nightly.3." >&2
+              exit 1
+            fi
+            settings+=("MARKETING_VERSION=${BASH_REMATCH[1]}")
+            if [[ -n "${BASH_REMATCH[4]}" ]]; then
+              settings+=("CURRENT_PROJECT_VERSION=${BASH_REMATCH[4]}")
+            fi
+            build_ref="$GITHUB_REF_NAME"
+          fi
+
+          xcodebuild -version
+          xcodebuild -project StereoTile.xcodeproj -scheme StereoTile \
+            -configuration Release -destination 'generic/platform=macOS' \
+            -derivedDataPath "$RUNNER_TEMP/stereotile-derived-data" \
+            "${settings[@]}" build
+
+          app="$products/StereoTile.app"
+          xcrun lipo "$app/Contents/MacOS/StereoTile" -verify_arch arm64 x86_64
+          codesign --verify --strict --all-architectures "$app"
+
+          mkdir -p "$payload" "$artifacts"
+          ditto "$app" "$payload/StereoTile.app"
+          ln -s /Applications "$payload/Applications"
+
+          image="StereoTile-$build_ref-universal.dmg"
+          hdiutil create -fs HFS+ -format UDZO -volname StereoTile -nospotlight \
+            -srcfolder "$payload" "$artifacts/$image"
+          hdiutil verify "$artifacts/$image"
+          cd "$artifacts"
+          shasum -a 256 "$image" > "$image.sha256"
+
+      - name: Upload DMG and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: StereoTile-Universal-DMG
+          path: |
+            ${{ runner.temp }}/stereotile-artifacts/*.dmg
+            ${{ runner.temp }}/stereotile-artifacts/*.dmg.sha256
+          if-no-files-found: error
+          compression-level: 0
